@@ -15,3 +15,22 @@ dist/
 # in $XDG_CONFIG_HOME/pixivutil-gui/, but ignore the old in-tree name too so an
 # older working copy cannot commit one.
 pixivutil-gui.ini
+
+# LLM / AI-assistant context files: kept local, never published
+CLAUDE.md
+CLAUDE.local.md
+AGENTS.md
+GEMINI.md
+.claude/
+.cursor/
+.cursorrules
+.windsurfrules
+.clinerules
+.kilocode/
+.roo/
+.aider*
+.continue/
+.codex/
+.gemini/
+.github/copilot-instructions.md
+.github/instructions/
