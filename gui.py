@@ -49,7 +49,7 @@ from PyQt6.QtWidgets import (
     QStackedWidget, QStatusBar, QTabWidget, QTextEdit, QVBoxLayout, QWidget,
 )
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 
 # Frozen (PyInstaller/AppImage) builds have no __file__ on disk to speak of, and
 # the bundle is mounted read-only, so nothing may be written next to it.

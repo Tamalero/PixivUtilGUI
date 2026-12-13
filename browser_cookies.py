@@ -9,9 +9,11 @@ through a short-lived private copy of config.ini (see gui.py).
 * Firefox family (Firefox, Zen, LibreWolf, Floorp, Waterfox): cookies.sqlite is
   plain SQLite. Read with the standard library only.
 * Chromium family (Chromium, Chrome, Brave, Vivaldi, Edge, Opera): the values
-  are encrypted with a key kept in KWallet / the Secret Service. Decrypting
-  that is delegated to yt-dlp's cookie reader, which is optional: without
-  yt-dlp those browsers report a clear error instead.
+  are AES-128-CBC encrypted, the same scheme as Chromium's os_crypt on Linux
+  (components/os_crypt/sync/os_crypt_linux.cc). "v10" values use a fixed
+  password; "v11" values use the "<Name> Safe Storage" password the browser
+  keeps in KWallet (KDE) or the Secret Service (GNOME and others). Needs the
+  `cryptography` package; `secretstorage` only for the Secret Service.
 
 Never print or log a cookie value: a Pixiv PHPSESSID starts with the account's
 numeric user id.
@@ -19,6 +21,7 @@ numeric user id.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import sqlite3
@@ -36,7 +39,8 @@ WANTED = {
 
 FIREFOX, CHROMIUM = "firefox", "chromium"
 
-# key, label, family, yt-dlp browser name (Chromium family only), profile roots
+# key, label, family, keyring name (Chromium family: "<name> Safe Storage" in
+# KWallet / the Secret Service, as observed on Linux), profile roots
 BROWSERS = (
     ("firefox", "Firefox", FIREFOX, "", (
         "~/.mozilla/firefox", "~/snap/firefox/common/.mozilla/firefox",
@@ -47,16 +51,16 @@ BROWSERS = (
         "~/.librewolf", "~/.var/app/io.gitlab.librewolf-community/.librewolf")),
     ("floorp", "Floorp", FIREFOX, "", ("~/.floorp", "~/.var/app/one.ablaze.floorp/.floorp")),
     ("waterfox", "Waterfox", FIREFOX, "", ("~/.waterfox",)),
-    ("chromium", "Chromium", CHROMIUM, "chromium", (
+    ("chromium", "Chromium", CHROMIUM, "Chromium", (
         "~/.config/chromium", "~/.var/app/org.chromium.Chromium/config/chromium")),
-    ("chrome", "Google Chrome", CHROMIUM, "chrome", (
+    ("chrome", "Google Chrome", CHROMIUM, "Chrome", (
         "~/.config/google-chrome", "~/.var/app/com.google.Chrome/config/google-chrome")),
-    ("brave", "Brave", CHROMIUM, "brave", (
+    ("brave", "Brave", CHROMIUM, "Brave", (
         "~/.config/BraveSoftware/Brave-Browser",
         "~/.var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser")),
-    ("vivaldi", "Vivaldi", CHROMIUM, "vivaldi", ("~/.config/vivaldi",)),
-    ("edge", "Microsoft Edge", CHROMIUM, "edge", ("~/.config/microsoft-edge",)),
-    ("opera", "Opera", CHROMIUM, "opera", ("~/.config/opera",)),
+    ("vivaldi", "Vivaldi", CHROMIUM, "Chrome", ("~/.config/vivaldi",)),
+    ("edge", "Microsoft Edge", CHROMIUM, "Chromium", ("~/.config/microsoft-edge",)),
+    ("opera", "Opera", CHROMIUM, "Chromium", ("~/.config/opera",)),
 )
 BY_KEY = {b[0]: b for b in BROWSERS}
 
@@ -104,7 +108,9 @@ def profile_dirs(key: str) -> list[Path]:
         base = Path(root).expanduser()
         if not base.is_dir():
             continue
-        for child in sorted(base.iterdir()):
+        # Opera keeps a single profile in the root folder itself.
+        candidates = [base, *sorted(base.iterdir())] if entry[2] == CHROMIUM else sorted(base.iterdir())
+        for child in candidates:
             if not child.is_dir():
                 continue
             if entry[2] == FIREFOX and (child / "cookies.sqlite").is_file():
@@ -174,32 +180,169 @@ def _firefox_profile(profile: Path) -> dict:
     return out
 
 
-class _QuietLogger:
-    """yt-dlp wants a logger; keep its chatter (and any values) out of the log."""
-    def debug(self, *a, **k): pass
-    def info(self, *a, **k): pass
-    def warning(self, *a, **k): pass
-    def error(self, *a, **k): pass
+# ── Chromium family ──────────────────────────────────────────────────────────
+
+CHROME_EPOCH_OFFSET = 11644473600        # seconds from 1601-01-01 to 1970-01-01
 
 
-def _chromium_profile(ytdlp_name: str, profile: Path) -> dict:
+def _derive_key(password: bytes) -> bytes:
+    return hashlib.pbkdf2_hmac("sha1", password, b"saltysalt", 1, 16)
+
+
+def _kwallet_password(name: str) -> bytes | None:
+    """The "<name> Safe Storage" password from KWallet, or None."""
+    if not shutil.which("kwallet-query"):
+        return None
+    version = os.environ.get("KDE_SESSION_VERSION", "")
+    service = {"6": "kwalletd6", "5": "kwalletd5"}.get(version, "kwalletd")
+    wallet = "kdewallet"
     try:
-        from yt_dlp.cookies import extract_cookies_from_browser
-    except ImportError as ex:
-        raise RuntimeError(
-            "reading Chromium-based browsers needs yt-dlp (sudo pacman -S yt-dlp)") from ex
-    jar = extract_cookies_from_browser(ytdlp_name, str(profile), _QuietLogger())
-    out = {}
-    now = time.time()
-    for cookie in jar:
-        for what, (name, domain) in WANTED.items():
-            host = (cookie.domain or "").lstrip(".")
-            if cookie.name == name and (host == domain or host.endswith("." + domain)):
-                if not cookie.value or (cookie.expires and cookie.expires < now):
+        out = subprocess.run(
+            ["dbus-send", "--session", "--print-reply=literal", f"--dest=org.kde.{service}",
+             f"/modules/{service}", "org.kde.KWallet.networkWallet"],
+            capture_output=True, text=True, timeout=10)
+        if out.returncode == 0 and out.stdout.strip():
+            wallet = out.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        out = subprocess.run(
+            ["kwallet-query", "--read-password", f"{name} Safe Storage",
+             "--folder", f"{name} Keys", wallet],
+            capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0 or out.stdout.lower().startswith(b"failed to read"):
+        return None
+    return out.stdout.rstrip(b"\n")
+
+
+def _secret_service_password(name: str) -> bytes | None:
+    """The "<name> Safe Storage" password from the Secret Service, or None."""
+    try:
+        import secretstorage
+    except ImportError:
+        return None
+    try:
+        con = secretstorage.dbus_init()
+        try:
+            collection = secretstorage.get_default_collection(con)
+            if collection.is_locked():
+                collection.unlock()
+            for item in collection.get_all_items():
+                if item.get_label() == f"{name} Safe Storage":
+                    return item.get_secret()
+        finally:
+            con.close()
+    except Exception:
+        return None
+    return None
+
+
+def _keyring_password(name: str) -> bytes | None:
+    """
+    Where Chromium keeps its v11 password depends on the desktop: KWallet on
+    KDE, the Secret Service elsewhere. Try the likely one first, then the other.
+    """
+    desktop = (os.environ.get("XDG_CURRENT_DESKTOP", "") + ":"
+               + os.environ.get("DESKTOP_SESSION", "")).lower()
+    order = ((_kwallet_password, _secret_service_password) if "kde" in desktop
+             else (_secret_service_password, _kwallet_password))
+    for lookup in order:
+        password = lookup(name)
+        if password is not None:
+            return password
+    return None
+
+
+class _ChromiumDecryptor:
+    def __init__(self, keyring_name: str):
+        try:
+            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        except ImportError as ex:
+            raise RuntimeError("reading Chromium-based browsers needs the cryptography "
+                               "package (sudo pacman -S python-cryptography)") from ex
+        self._cipher = lambda key: Cipher(algorithms.AES(key), modes.CBC(b" " * 16))
+        self._keyring_name = keyring_name
+        self._v10 = _derive_key(b"peanuts")
+        self._empty = _derive_key(b"")
+        self._v11 = None
+        self._v11_looked_up = False
+
+    def _v11_key(self):
+        if not self._v11_looked_up:        # one keyring lookup per read, at most
+            self._v11_looked_up = True
+            password = _keyring_password(self._keyring_name)
+            self._v11 = _derive_key(password) if password is not None else None
+        return self._v11
+
+    def decrypt(self, blob: bytes, host: str, meta_version: int) -> str | None:
+        version, data = blob[:3], blob[3:]
+        if version == b"v10":
+            keys = (self._v10, self._empty)
+        elif version == b"v11":
+            keys = tuple(k for k in (self._v11_key(), self._empty) if k is not None)
+        else:
+            return None
+        if not data or len(data) % 16:
+            return None
+        for key in keys:
+            decryptor = self._cipher(key).decryptor()
+            plain = decryptor.update(data) + decryptor.finalize()
+            pad = plain[-1]
+            if not 1 <= pad <= 16 or plain[-pad:] != bytes([pad]) * pad:
+                continue
+            plain = plain[:-pad]
+            # Database version 24+ prefixes each value with SHA-256(host).
+            if meta_version >= 24:
+                if plain[:32] != hashlib.sha256(host.encode()).digest():
                     continue
-                # Chromium gives no last-access time here; prefer the later expiry.
-                if what not in out or (cookie.expires or 0) > out[what][2]:
-                    out[what] = (cookie.value, cookie.expires or 0, cookie.expires or 0)
+                plain = plain[32:]
+            try:
+                return plain.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+        return None
+
+
+def _chromium_profile(keyring_name: str, profile: Path) -> dict:
+    """what -> (value, expiry, last_accessed) for one Chromium-family profile."""
+    db = profile / "Network" / "Cookies"
+    if not db.is_file():
+        db = profile / "Cookies"
+    out = {}
+    decryptor = None
+    with _private_tempdir() as tmp:
+        for suffix in ("", "-journal", "-wal"):
+            src = Path(str(db) + suffix)
+            if src.exists():
+                shutil.copyfile(src, Path(tmp) / f"Cookies{suffix}")
+        con = sqlite3.connect(str(Path(tmp) / "Cookies"))
+        try:
+            row = con.execute("SELECT value FROM meta WHERE key = 'version'").fetchone()
+            meta_version = int(row[0]) if row else 0
+            now = time.time()
+            for what, (name, domain) in WANTED.items():
+                rows = con.execute(
+                    "SELECT host_key, value, encrypted_value, expires_utc, last_access_utc "
+                    "FROM cookies WHERE name = ? AND (host_key = ? OR host_key LIKE ?)",
+                    (name, domain, f"%.{domain}")).fetchall()
+                for host, value, blob, expires_utc, accessed in rows:
+                    if not value and blob:
+                        if decryptor is None:
+                            decryptor = _ChromiumDecryptor(keyring_name)
+                        value = decryptor.decrypt(bytes(blob), host, meta_version)
+                    if not value:
+                        continue
+                    expiry = expires_utc // 1_000_000 - CHROME_EPOCH_OFFSET if expires_utc else 0
+                    if expiry and expiry < now:
+                        continue
+                    if what not in out or (accessed or 0) > out[what][2]:
+                        out[what] = (value, expiry, accessed or 0)
+        finally:
+            con.close()
+    if decryptor is not None and not out:
+        raise RuntimeError("found a login but could not decrypt it (keyring password unavailable?)")
     return out
 
 

@@ -52,8 +52,9 @@ cd PixivUtilGUI
 - PyQt6 — on Arch/CachyOS: `sudo pacman -S python-pyqt6`
 - A working PixivUtil2 checkout, with its own dependencies installed
   (`uv sync`, or a `.venv` in that folder)
-- Optional: `yt-dlp` (`sudo pacman -S yt-dlp`), only to read the login from a
-  Chromium-based browser (Chromium, Chrome, Brave, Vivaldi, Edge, Opera).
+- Only to read the login from a Chromium-based browser (Chromium, Chrome,
+  Brave, Vivaldi, Edge, Opera) when running from source: `python-cryptography`,
+  plus `python-secretstorage` outside KDE. Both are bundled in the AppImage.
   Firefox-based browsers need nothing extra.
 
 ## Running

@@ -60,6 +60,8 @@ pyinstaller \
     --exclude-module tkinter \
     --exclude-module PIL \
     --exclude-module numpy \
+    --exclude-module yt_dlp \
+    --exclude-module curl_cffi \
     packaging/entry.py; or exit 1
 
 echo "── AppDir"
