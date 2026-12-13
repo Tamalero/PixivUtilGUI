@@ -49,7 +49,7 @@ from PyQt6.QtWidgets import (
     QStackedWidget, QStatusBar, QTabWidget, QTextEdit, QVBoxLayout, QWidget,
 )
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 # Frozen (PyInstaller/AppImage) builds have no __file__ on disk to speak of, and
 # the bundle is mounted read-only, so nothing may be written next to it.
@@ -837,9 +837,14 @@ def patch_ini(path: Path, changes: dict) -> None:
     """
     if not changes:
         return
-    original = path.read_text(encoding="utf-8").splitlines(keepends=True)
-    (path.parent / (path.name + ".gui-bak")).write_text("".join(original), encoding="utf-8")
+    original = path.read_text(encoding="utf-8")
+    (path.parent / (path.name + ".gui-bak")).write_text(original, encoding="utf-8")
+    path.write_text(patched_ini_text(original, changes), encoding="utf-8")
 
+
+def patched_ini_text(text: str, changes: dict) -> str:
+    """`text` with only the changed (section, key) lines rewritten."""
+    original = text.splitlines(keepends=True)
     pending = dict(changes)
     section = None
     out = []
@@ -871,7 +876,96 @@ def patch_ini(path: Path, changes: dict) -> None:
                 text = text[:at] + "".join(lines) + text[at:]
         out = [text]
 
-    path.write_text("".join(out), encoding="utf-8")
+    return "".join(out)
+
+
+# ── session cookie from the browser ───────────────────────────────────────────
+#
+# config.ini is where PixivUtil2 expects the PHPSESSID / FANBOXSESSID cookies,
+# and it is plain text inside the checkout. Instead, when a job starts the GUI
+# reads the cookies from a browser (browser_cookies.py), writes a private copy
+# of config.ini with them filled in under $XDG_RUNTIME_DIR (a per-user tmpfs,
+# mode 0600), runs PixivUtil2 with `-c <copy>` and removes the copy when the run
+# ends. The real config.ini is never touched. Anything PixivUtil2 writes back
+# during the run (a renewed cookie) goes to the copy, which is fine: the
+# browser stays the source.
+
+COOKIE_SOURCE_KEY = "cookie_browser"        # in the GUI's settings.ini
+COOKIE_DEFAULT = "default"                  # the desktop's default browser
+COOKIE_CONFIG = "config"                    # off: use config.ini as before
+SESSION_DIR = (Path(os.environ["XDG_RUNTIME_DIR"]) if os.environ.get("XDG_RUNTIME_DIR")
+               else Path("/tmp")) / "pixivutil-gui"
+
+
+def cookie_source() -> str:
+    return load_settings().get(COOKIE_SOURCE_KEY, COOKIE_DEFAULT) or COOKIE_DEFAULT
+
+
+def resolve_browser(source: str) -> str:
+    """The browser key a cookie source points at ('' = none)."""
+    import browser_cookies as bc
+    if source == COOKIE_CONFIG:
+        return ""
+    if source == COOKIE_DEFAULT:
+        return bc.default_browser()
+    return source
+
+
+def read_browser_session(source: str):
+    """(Found or None, log line) for a cookie source. Never includes a value."""
+    import browser_cookies as bc
+    if source == COOKIE_CONFIG:
+        return None, ""
+    key = resolve_browser(source)
+    if not key:
+        return None, "Could not tell which browser is the default; using the cookie in config.ini."
+    return bc.find_session_cookies(key), ""
+
+
+def write_session_config(config_path: Path, found) -> Path:
+    """A 0600 copy of config_path with the browser's cookies filled in."""
+    changes = {}
+    if "pixiv" in found.values:
+        changes[("Authentication", "cookie")] = found.values["pixiv"]
+    if "fanbox" in found.values:
+        changes[("Authentication", "cookieFanbox")] = found.values["fanbox"]
+    text = patched_ini_text(config_path.read_text(encoding="utf-8"), changes)
+    SESSION_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(SESSION_DIR, 0o700)
+    target = SESSION_DIR / f"config-{os.getpid()}-{int(time.time() * 1000)}.ini"
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    return target
+
+
+def discard_session_config(path: Path | None) -> None:
+    """
+    Remove a copy made by write_session_config, plus the .bak / .tmp /
+    .error-<time> siblings PixivUtil2's writeConfig() leaves next to it, all of
+    which hold the cookie. Nothing outside SESSION_DIR is ever touched.
+    """
+    if path is None or path.parent != SESSION_DIR or not path.name.startswith("config-"):
+        return
+    for leftover in [path, *SESSION_DIR.glob(path.name + ".*")]:
+        try:
+            leftover.unlink()
+        except OSError:
+            pass
+
+
+def discard_stale_session_configs() -> None:
+    """Copies left by a crashed run of this program, from a process now gone."""
+    for path in SESSION_DIR.glob("config-*"):
+        try:
+            pid = int(path.name.split("-")[1])
+        except (IndexError, ValueError):
+            continue
+        if pid != os.getpid() and not Path(f"/proc/{pid}").exists():
+            try:
+                path.unlink()
+            except OSError:
+                pass
 
 
 def as_bool(value: str, default: bool = False) -> bool:
@@ -1026,10 +1120,12 @@ class RunWorker(QThread):
     counts = pyqtSignal(int, int, int)   # (downloaded, existing, errors)
     done = pyqtSignal(int, str)          # (exit code, message)
 
-    def __init__(self, job: Job, config_path: str = ""):
+    def __init__(self, job: Job, config_path: str = "", session_config: Path | None = None):
         super().__init__()
         self.job = job
-        self.config_path = config_path
+        # A private copy holding the browser's cookies, removed when the run ends.
+        self.session_config = session_config
+        self.config_path = str(session_config) if session_config else config_path
         self.proc: subprocess.Popen | None = None
         self._cur = ""
         self._last_transient = None
@@ -1054,6 +1150,12 @@ class RunWorker(QThread):
     # -- lifecycle ------------------------------------------------------------
 
     def run(self):
+        try:
+            self._run_child()
+        finally:
+            discard_session_config(self.session_config)
+
+    def _run_child(self):
         argv = self.argv()
         env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
         try:
@@ -1552,6 +1654,8 @@ class MainWindow(QMainWindow):
             group = QGroupBox(title)
             form = QFormLayout(group)
             form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+            if title == "Authentication":
+                form.addRow(QLabel("Login cookie from:"), self._cookie_source_row())
             for section, key, label, kind, choices in entries:
                 current = self.config_values.get((section, key), "")
                 widget, getter, setter = self._make_setting(kind, current, choices)
@@ -1594,6 +1698,58 @@ class MainWindow(QMainWindow):
         buttons.addStretch(1)
         outer.addLayout(buttons)
         return page
+
+    def _cookie_source_row(self) -> QWidget:
+        """
+        Where the Pixiv / FANBOX login comes from. A GUI setting, saved as soon
+        as it changes (it is not a config.ini key, so "Save" is not involved).
+        """
+        import browser_cookies as bc
+        row = QWidget()
+        box = QHBoxLayout(row)
+        box.setContentsMargins(0, 0, 0, 0)
+        combo = QComboBox()
+        default_key = bc.default_browser()
+        default_label = bc.BY_KEY[default_key][1] if default_key else "not detected"
+        combo.addItem(f"Default browser ({default_label})", COOKIE_DEFAULT)
+        installed = set(bc.installed_browsers())
+        for key, label, *_ in bc.BROWSERS:
+            if key in installed:
+                combo.addItem(label, key)
+        combo.addItem("config.ini (the fields below)", COOKIE_CONFIG)
+        current = cookie_source()
+        index = combo.findData(current)
+        if index < 0:                       # a browser that is no longer installed
+            combo.addItem(f"{bc.BY_KEY.get(current, (current, current))[1]} (not found)", current)
+            index = combo.count() - 1
+        combo.setCurrentIndex(index)
+        combo.currentIndexChanged.connect(
+            lambda *_: save_settings(**{COOKIE_SOURCE_KEY: combo.currentData()}))
+        check = QPushButton("Check now")
+        check.clicked.connect(lambda: self._check_cookie_source(combo.currentData()))
+        box.addWidget(combo, 1)
+        box.addWidget(check)
+        row.setToolTip(
+            "Each run reads the Pixiv and FANBOX login from this browser, so it "
+            "stays current while you stay logged in there. The cookies go to "
+            "PixivUtil2 in a private temporary copy of config.ini that is removed "
+            "when the run ends; config.ini itself is not changed. If the browser "
+            "has no Pixiv login, the cookie in config.ini is used as before.")
+        return row
+
+    def _check_cookie_source(self, source: str):
+        if source == COOKIE_CONFIG:
+            QMessageBox.information(self, "Login cookie",
+                                    "Runs use the cookie fields in config.ini.")
+            return
+        try:
+            found, note = read_browser_session(source)
+        except Exception as ex:
+            found, note = None, f"Could not read the browser's cookies: {ex}"
+        text = note or found.describe()
+        if found is not None and not found.values and not found.error:
+            text += ".\n\nLog in to pixiv.net (and fanbox.cc for FANBOX) in that browser, then check again."
+        QMessageBox.information(self, "Login cookie", text)
 
     def _confirm_danger(self, box: QCheckBox, enabled: bool):
         """Warn once, the first time adult content is switched on."""
@@ -1935,6 +2091,39 @@ class MainWindow(QMainWindow):
         self.forms.setCurrentIndex(self.form_index[op])
         self._refresh_command()
 
+    def _session_config(self) -> Path | None:
+        """
+        Read the login cookies from the chosen browser and return a private
+        config copy holding them, or None to run on config.ini as it is.
+        Logs where the login came from, never the value.
+        """
+        source = cookie_source()
+        if source == COOKIE_CONFIG:
+            return None
+        try:
+            found, note = read_browser_session(source)
+        except Exception as ex:
+            self._append(f"Could not read the browser's cookies ({ex}); "
+                         "using the cookie in config.ini.", "warn")
+            return None
+        if note:
+            self._append(note, "warn")
+        if found is None:
+            return None
+        if not found.values:
+            self._append(found.describe() + ". Using the cookie in config.ini; "
+                         "log in to Pixiv in that browser to use it instead.", "warn")
+            return None
+        try:
+            session = write_session_config(self.config_path, found)
+        except OSError as ex:
+            self._append(f"Could not prepare the session config ({ex}); "
+                         "using config.ini as it is.", "warn")
+            return None
+        self._append(found.describe() + ". Used for this run only; "
+                     "config.ini is not changed.", "ok")
+        return session
+
     def _config_arg(self) -> str:
         default = PIXIVUTIL_DIR / CONFIG_NAME
         return "" if self.config_path == default else str(self.config_path)
@@ -2006,7 +2195,7 @@ class MainWindow(QMainWindow):
         self._touched_dirs = set()
         self._append(f"$ {self.command_view.text()}", "ok")
 
-        self.worker = RunWorker(job, self._config_arg())
+        self.worker = RunWorker(job, self._config_arg(), self._session_config())
         self.worker.line.connect(self._on_line)
         self.worker.title.connect(self._on_title)
         self.worker.overall.connect(self._on_overall)
@@ -2443,6 +2632,18 @@ def report_paths(explicit: str = "") -> int:
     print(f"  interpreter   : {find_python()}")
     print(f"  config.ini    : {found / CONFIG_NAME}"
           f"{'' if (found / CONFIG_NAME).exists() else '  (missing)'}")
+    import browser_cookies as bc
+    source = cookie_source()
+    print(f"  cookie source : {source}"
+          + (f" -> {resolve_browser(source) or 'not detected'}" if source == COOKIE_DEFAULT else ""))
+    print(f"  browsers      : {', '.join(bc.installed_browsers()) or 'none found'}")
+    if source != COOKIE_CONFIG:
+        try:
+            found_cookies, note = read_browser_session(source)
+            print(f"  login         : {note or found_cookies.describe()}")
+        except Exception as ex:
+            print(f"  login         : could not read cookies ({ex})")
+    print(f"  session copies: {SESSION_DIR}")
     return 0
 
 
@@ -2481,6 +2682,7 @@ def main():
         from PyQt6.QtGui import QIcon
         app.setWindowIcon(QIcon(str(icon_path)))
 
+    discard_stale_session_configs()
     window = MainWindow()
     window.show()
     return app.exec()

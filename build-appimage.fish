@@ -53,6 +53,7 @@ pyinstaller \
     --windowed \
     --paths . \
     --hidden-import gui \
+    --hidden-import browser_cookies \
     --exclude-module PyQt6.QtWebEngineWidgets \
     --exclude-module PyQt6.QtWebEngineCore \
     --exclude-module PyQt6.QtWebEngineQuick \

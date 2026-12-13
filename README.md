@@ -52,6 +52,9 @@ cd PixivUtilGUI
 - PyQt6 — on Arch/CachyOS: `sudo pacman -S python-pyqt6`
 - A working PixivUtil2 checkout, with its own dependencies installed
   (`uv sync`, or a `.venv` in that folder)
+- Optional: `yt-dlp` (`sudo pacman -S yt-dlp`), only to read the login from a
+  Chromium-based browser (Chromium, Chrome, Brave, Vivaldi, Edge, Opera).
+  Firefox-based browsers need nothing extra.
 
 ## Running
 
@@ -115,6 +118,17 @@ Also included:
   keys shown are rewritten, line by line, and the previous file is kept as
   `config.ini.gui-bak`. The browser to impersonate is a dropdown, filled from
   the `curl_cffi` in your own checkout, with a Custom option.
+- **Login from your browser** — no more copying `PHPSESSID` out of the
+  developer tools. Each run reads the Pixiv and FANBOX session cookies from the
+  browser picked under Settings → *Login cookie from* (your default browser
+  unless you choose another), so the login stays current as long as you stay
+  logged in there. When several profiles are logged in, the most recently used
+  one wins. The cookies reach PixivUtil2 through a private temporary copy of
+  `config.ini` (mode 0600, under `$XDG_RUNTIME_DIR`) that is removed when the
+  run ends, so they are never written into the checkout. If the browser has no
+  Pixiv login, the cookie in `config.ini` is used as before; choosing
+  *config.ini* turns the feature off. **Check now** shows what was found
+  (profile and expiry, never the value).
 - **Lists** — edits `list.txt`, the tag list, the FANBOX list and the blacklist
   files at the paths the config resolves to.
 - A warning when another PixivUtil2 is already running, since they share
